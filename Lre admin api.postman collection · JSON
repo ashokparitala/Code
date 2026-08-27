@@ -1,0 +1,233 @@
+{
+	"info": {
+		"_postman_id": "8f3c1a52-6d41-4b7e-9a10-2c5e7b0d4411",
+		"name": "LRE Admin REST API (loa-pe-qa)",
+		"description": "LoadRunner Enterprise / OpenText Enterprise Performance Engineering Administration REST API.\n\nFlow:\n1. Run 'Authenticate (Client Keys)' once  -> returns HTTP 200 and sets the ADM_LWSSO cookie.\n2. Run any of the other requests  -> Postman's cookie jar sends ADM_LWSSO automatically.\n\nNotes:\n- Keep the /Admin path capitalized. In LRE 25.1+ the auth cookie path is case sensitive, so /admin/... will fail with 403.\n- X-XSRF-Header is required from LRE 2021 R1 onward; the value is irrelevant, it just has to be present.\n- Turn OFF SSL certificate verification (Settings > General) for internal QA servers.\n- Import the companion environment file and select it before sending anything.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"item": [
+		{
+			"name": "1. Authenticate (Client Keys)",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"Authenticated (200)\", function () {",
+							"    pm.response.to.have.status(200);",
+							"});",
+							"",
+							"// Stash the LW-SSO cookie so it can be sent manually if the cookie jar is off.",
+							"var cookie = pm.cookies.get(\"ADM_LWSSO\");",
+							"if (cookie) {",
+							"    pm.environment.set(\"admCookie\", cookie);",
+							"    console.log(\"ADM_LWSSO captured.\");",
+							"} else {",
+							"    console.log(\"No ADM_LWSSO cookie found - check the Cookies panel and the response headers.\");",
+							"}"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "POST",
+				"header": [
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					},
+					{
+						"key": "Accept",
+						"value": "application/json"
+					},
+					{
+						"key": "X-XSRF-Header",
+						"value": "postman"
+					}
+				],
+				"body": {
+					"mode": "raw",
+					"raw": "{\n  \"ClientIdKey\": \"{{clientId}}\",\n  \"ClientSecretKey\": \"{{clientSecret}}\"\n}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{baseUrl}}/Admin/rest/authentication-point/authenticateclient",
+					"host": [
+						"{{baseUrl}}"
+					],
+					"path": [
+						"Admin",
+						"rest",
+						"authentication-point",
+						"authenticateclient"
+					]
+				},
+				"description": "POST form of AuthenticateClient, for external applications (LRE 2021 R1 and later). Logs in with the ClientIdKey / ClientSecretKey pair and returns the LW-SSO cookie used by every subsequent request.\n\nIf this environment ever turns out to be multi-tenant, add the query parameter ?tenant=<tenant-guid>."
+			},
+			"response": []
+		},
+		{
+			"name": "2. Get All Users",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test(\"Status 200\", function () {",
+							"    pm.response.to.have.status(200);",
+							"});",
+							"",
+							"pm.test(\"Returns an array of users\", function () {",
+							"    var users = pm.response.json();",
+							"    pm.expect(users).to.be.an(\"array\");",
+							"    console.log(\"User count: \" + users.length);",
+							"});"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [
+					{
+						"key": "Accept",
+						"value": "application/json"
+					},
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					},
+					{
+						"key": "X-XSRF-Header",
+						"value": "postman"
+					}
+				],
+				"url": {
+					"raw": "{{baseUrl}}/Admin/rest/v1/users",
+					"host": [
+						"{{baseUrl}}"
+					],
+					"path": [
+						"Admin",
+						"rest",
+						"v1",
+						"users"
+					]
+				},
+				"description": "Returns all system users and their details. Available in LRE 2020 SP3 and later.\n\nResponse fields include ID, UserName, FullName, Status, LastUpdateDate, TenantAdmin, SiteAdmin, AdminViewer, Email, Description, PermissionLevel, UsIsLDAP, LDAPServerId, LDAPUserName, UsDomAuth.\n\nPermissionLevel: 1 = regular user, 3 = admin viewer, 7 = tenant admin, 9 = site admin, 10 = system admin."
+			},
+			"response": []
+		},
+		{
+			"name": "3. Get All Users (with project roles)",
+			"request": {
+				"method": "GET",
+				"header": [
+					{
+						"key": "Accept",
+						"value": "application/json"
+					},
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					},
+					{
+						"key": "X-XSRF-Header",
+						"value": "postman"
+					}
+				],
+				"url": {
+					"raw": "{{baseUrl}}/Admin/rest/v1/users?include=user-roles",
+					"host": [
+						"{{baseUrl}}"
+					],
+					"path": [
+						"Admin",
+						"rest",
+						"v1",
+						"users"
+					],
+					"query": [
+						{
+							"key": "include",
+							"value": "user-roles"
+						}
+					]
+				},
+				"description": "Same as Get All Users, but the AdditionalData element is populated with each user's project and project-role assignments (Domain, ProjectName, ProjectID, Role).\n\nRequires LRE 2023 or later. JSON only - XML is not supported for this parameter. AdditionalData stays null for users with no project assignments.\n\nThis is the call to use for an IGA reconciliation feed, since it gives entitlements alongside the account."
+			},
+			"response": []
+		},
+		{
+			"name": "4. Get User By ID",
+			"request": {
+				"method": "GET",
+				"header": [
+					{
+						"key": "Accept",
+						"value": "application/json"
+					},
+					{
+						"key": "Content-Type",
+						"value": "application/json"
+					},
+					{
+						"key": "X-XSRF-Header",
+						"value": "postman"
+					}
+				],
+				"url": {
+					"raw": "{{baseUrl}}/Admin/rest/v1/users/{{userId}}",
+					"host": [
+						"{{baseUrl}}"
+					],
+					"path": [
+						"Admin",
+						"rest",
+						"v1",
+						"users",
+						"{{userId}}"
+					]
+				},
+				"description": "Returns a single user. Set the userId environment variable to the numeric ID returned by Get All Users."
+			},
+			"response": []
+		},
+		{
+			"name": "5. Logout",
+			"request": {
+				"method": "GET",
+				"header": [
+					{
+						"key": "Accept",
+						"value": "application/json"
+					},
+					{
+						"key": "X-XSRF-Header",
+						"value": "postman"
+					}
+				],
+				"url": {
+					"raw": "{{baseUrl}}/Admin/rest/authentication-point/logout",
+					"host": [
+						"{{baseUrl}}"
+					],
+					"path": [
+						"Admin",
+						"rest",
+						"authentication-point",
+						"logout"
+					]
+				},
+				"description": "Releases the log-on and session. The X-XSRF-Header header is mandatory here on LRE 2021 R1 and later - without it this call returns HTTP 500 with a security violation message."
+			},
+			"response": []
+		}
+	]
+}
