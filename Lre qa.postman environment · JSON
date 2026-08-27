@@ -1,0 +1,44 @@
+{
+	"id": "2a7b9e04-3f18-4c66-b5d2-7e91a0c3d582",
+	"name": "LRE QA - loa-pe-qa",
+	"values": [
+		{
+			"key": "baseUrl",
+			"value": "https://loa-pe-qa.pncint.net",
+			"type": "default",
+			"enabled": true
+		},
+		{
+			"key": "clientId",
+			"value": "PASTE_I_KEY_HERE",
+			"type": "default",
+			"enabled": true
+		},
+		{
+			"key": "clientSecret",
+			"value": "PASTE_S_KEY_HERE",
+			"type": "secret",
+			"enabled": true
+		},
+		{
+			"key": "admCookie",
+			"value": "",
+			"type": "default",
+			"enabled": true
+		},
+		{
+			"key": "userId",
+			"value": "3",
+			"type": "default",
+			"enabled": true
+		},
+		{
+			"key": "tenant",
+			"value": "",
+			"type": "default",
+			"enabled": true
+		}
+	],
+	"_postman_variable_scope": "environment",
+	"_postman_exported_using": "Postman/11"
+}
