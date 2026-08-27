@@ -1,0 +1,288 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!DOCTYPE Rule PUBLIC "sailpoint.dtd" "sailpoint.dtd">
+<Rule language="beanshell" name="KeyChain - Retired Asset Cleanup" type="Rule">
+  <Description>
+    KeyChain (IIQ) automation to discover and process decommissioned assets using Asset ID correlation.
+    Initial implementation includes:
+    - Retired asset fetch from dbo.spt_tpi_applications
+    - Idempotency tracker (Custom: RetiredAssetTracker)
+    - Discovery for Application / ManagedAttribute / Bundle / NHID
+    - Dry-run safe execution path
+  </Description>
+  <Signature>
+    <Inputs>
+      <Argument name="dryRun" type="boolean">
+        <Description>Default true. If true, no destructive action is performed.</Description>
+      </Argument>
+      <Argument name="maxAssets" type="int">
+        <Description>Optional cap on number of assets to process in a run.</Description>
+      </Argument>
+      <Argument name="specificAssetId" type="String">
+        <Description>Optional single Asset ID override for targeted execution.</Description>
+      </Argument>
+      <Argument name="trackerName" type="String">
+        <Description>Custom object name. Default: RetiredAssetTracker</Description>
+      </Argument>
+    </Inputs>
+    <Returns>
+      <Argument name="result" type="Map">
+        <Description>Summary payload with counts and processed asset IDs.</Description>
+      </Argument>
+    </Returns>
+  </Signature>
+  <Source><![CDATA[
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import org.apache.log4j.Logger;
+
+import sailpoint.api.SailPointContext;
+import sailpoint.object.Application;
+import sailpoint.object.Bundle;
+import sailpoint.object.Custom;
+import sailpoint.object.Filter;
+import sailpoint.object.Identity;
+import sailpoint.object.ManagedAttribute;
+import sailpoint.object.QueryOptions;
+import sailpoint.tools.GeneralException;
+import sailpoint.tools.Util;
+
+Logger logger = Logger.getLogger("keychain.retiredAssetCleanup");
+
+String TRACKER_DEFAULT = "RetiredAssetTracker";
+String TRACKER_ATTR = "processedAssetIds";
+String SQL_RETIRED = "SELECT asset_id FROM dbo.spt_tpi_applications WHERE status = 'Retired'";
+
+boolean asBoolean(Object value, boolean fallback) {
+  if (value == null) return fallback;
+  if (value instanceof Boolean) return ((Boolean) value).booleanValue();
+  return "true".equalsIgnoreCase(String.valueOf(value));
+}
+
+int asInt(Object value, int fallback) {
+  if (value == null) return fallback;
+  try {
+    return Integer.parseInt(String.valueOf(value));
+  } catch (Exception e) {
+    return fallback;
+  }
+}
+
+String asString(Object value, String fallback) {
+  if (Util.isNullOrEmpty(value)) return fallback;
+  return String.valueOf(value);
+}
+
+List<String> getRetiredAssetIds(SailPointContext context, String specificAssetId) throws GeneralException {
+  List<String> ids = new ArrayList<String>();
+  if (!Util.isNullOrEmpty(specificAssetId)) {
+    ids.add(specificAssetId);
+    return ids;
+  }
+
+  Connection conn = null;
+  PreparedStatement ps = null;
+  ResultSet rs = null;
+
+  try {
+    conn = context.getJdbcConnection();
+    ps = conn.prepareStatement(SQL_RETIRED);
+    rs = ps.executeQuery();
+
+    Set<String> dedup = new HashSet<String>();
+    while (rs.next()) {
+      String id = rs.getString("asset_id");
+      if (!Util.isNullOrEmpty(id)) {
+        id = id.trim();
+        if (!Util.isNullOrEmpty(id) && !dedup.contains(id)) {
+          dedup.add(id);
+          ids.add(id);
+        }
+      }
+    }
+  } catch (Exception e) {
+    throw new GeneralException("Failed retrieving retired asset IDs", e);
+  } finally {
+    Util.flushIterator(rs);
+    Util.close(ps);
+  }
+
+  return ids;
+}
+
+Custom getOrCreateTracker(SailPointContext context, String trackerName) throws GeneralException {
+  Custom tracker = context.getObjectByName(Custom.class, trackerName);
+  if (tracker == null) {
+    tracker = new Custom();
+    tracker.setName(trackerName);
+    tracker.put(TRACKER_ATTR, "");
+    context.saveObject(tracker);
+    context.commitTransaction();
+    context.decache(tracker);
+    tracker = context.getObjectByName(Custom.class, trackerName);
+  }
+  return tracker;
+}
+
+Set<String> loadProcessedAssetIds(SailPointContext context, String trackerName) throws GeneralException {
+  Set<String> processed = new HashSet<String>();
+  Custom tracker = getOrCreateTracker(context, trackerName);
+
+  Object raw = tracker.get(TRACKER_ATTR);
+  if (raw == null) return processed;
+
+  String csv = String.valueOf(raw);
+  if (!Util.isNullOrEmpty(csv)) {
+    List<String> values = Arrays.asList(csv.split(","));
+    for (String value : values) {
+      if (!Util.isNullOrEmpty(value)) processed.add(value.trim());
+    }
+  }
+
+  return processed;
+}
+
+void markAssetProcessed(SailPointContext context, String trackerName, Set<String> processed, String assetId, boolean dryRun) throws GeneralException {
+  if (dryRun) {
+    logger.info("[DRY-RUN] Skipping tracker update for assetId=" + assetId);
+    return;
+  }
+
+  processed.add(assetId);
+  Custom tracker = getOrCreateTracker(context, trackerName);
+
+  StringBuilder sb = new StringBuilder();
+  int i = 0;
+  for (String id : processed) {
+    if (i > 0) sb.append(",");
+    sb.append(id);
+    i++;
+  }
+
+  tracker.put(TRACKER_ATTR, sb.toString());
+  context.saveObject(tracker);
+  context.commitTransaction();
+}
+
+Application findApplicationByAssetId(SailPointContext context, String assetId) throws GeneralException {
+  QueryOptions qo = new QueryOptions();
+  qo.addFilter(Filter.eq("extendedAttributes.assetId", assetId));
+
+  List<Application> apps = context.getObjects(Application.class, qo);
+  if (apps == null || apps.isEmpty()) return null;
+  return apps.get(0);
+}
+
+List<ManagedAttribute> findEntitlementsByAssetId(SailPointContext context, String assetId) throws GeneralException {
+  QueryOptions qo = new QueryOptions();
+  qo.addFilter(Filter.eq("extendedAttributes.assetId", assetId));
+  return context.getObjects(ManagedAttribute.class, qo);
+}
+
+List<Bundle> findRolesByAssetId(SailPointContext context, String assetId) throws GeneralException {
+  QueryOptions qo = new QueryOptions();
+  qo.addFilter(Filter.eq("extendedAttributes.assetId", assetId));
+  return context.getObjects(Bundle.class, qo);
+}
+
+List<Identity> findNHIDsByAssetId(SailPointContext context, String assetId) throws GeneralException {
+  QueryOptions qo = new QueryOptions();
+  qo.addFilter(Filter.eq("type", "Non_Individual"));
+  qo.addFilter(Filter.eq("extendedAttributes.assetId", assetId));
+  return context.getObjects(Identity.class, qo);
+}
+
+Map processAssetId(SailPointContext context, String assetId, String trackerName, Set<String> processed, boolean dryRun) throws GeneralException {
+  Map details = new HashMap();
+  details.put("assetId", assetId);
+  details.put("status", "DISCOVERED");
+
+  Application app = findApplicationByAssetId(context, assetId);
+  List<ManagedAttribute> entitlements = findEntitlementsByAssetId(context, assetId);
+  List<Bundle> roles = findRolesByAssetId(context, assetId);
+  List<Identity> nhids = findNHIDsByAssetId(context, assetId);
+
+  details.put("applicationFound", app != null);
+  details.put("entitlementCount", entitlements == null ? 0 : entitlements.size());
+  details.put("roleCount", roles == null ? 0 : roles.size());
+  details.put("nhidCount", nhids == null ? 0 : nhids.size());
+
+  if (app == null && (entitlements == null || entitlements.isEmpty()) && (roles == null || roles.isEmpty()) && (nhids == null || nhids.isEmpty())) {
+    details.put("status", "NO_IN_SCOPE_OBJECTS");
+    markAssetProcessed(context, trackerName, processed, assetId, dryRun);
+    return details;
+  }
+
+  if (app != null && "delimited".equalsIgnoreCase(app.getType())) {
+    details.put("fileBasedApp", true);
+    logger.info("File-based application detected for assetId=" + assetId + ". Folder cleanup rule hook to be integrated.");
+  } else {
+    details.put("fileBasedApp", false);
+  }
+
+  // Phase-1 implementation is discovery + tracking only.
+  // Approval, deletion, reassociation, and SOD handling are added in next iterations.
+  details.put("status", dryRun ? "DISCOVERY_COMPLETE_DRY_RUN" : "DISCOVERY_COMPLETE");
+
+  markAssetProcessed(context, trackerName, processed, assetId, dryRun);
+  return details;
+}
+
+Map result = new HashMap();
+result.put("startTime", new Date());
+
+boolean dryRun = asBoolean(dryRun, true);
+int maxAssets = asInt(maxAssets, 0);
+String specificAssetId = asString(specificAssetId, null);
+String trackerName = asString(trackerName, TRACKER_DEFAULT);
+
+logger.info("Starting KeyChain retired asset cleanup rule. dryRun=" + dryRun + ", maxAssets=" + maxAssets + ", specificAssetId=" + specificAssetId + ", trackerName=" + trackerName);
+
+Set<String> processed = loadProcessedAssetIds(context, trackerName);
+List<String> retiredAssetIds = getRetiredAssetIds(context, specificAssetId);
+List<Map> assetSummaries = new ArrayList<Map>();
+
+int scanned = 0;
+int skippedAlreadyProcessed = 0;
+int handled = 0;
+
+for (String assetId : retiredAssetIds) {
+  if (maxAssets > 0 && handled >= maxAssets) {
+    logger.info("Max assets threshold reached: " + maxAssets);
+    break;
+  }
+
+  scanned++;
+  if (processed.contains(assetId)) {
+    skippedAlreadyProcessed++;
+    logger.info("Skipping already processed assetId=" + assetId);
+    continue;
+  }
+
+  Map perAsset = processAssetId(context, assetId, trackerName, processed, dryRun);
+  assetSummaries.add(perAsset);
+  handled++;
+}
+
+result.put("dryRun", dryRun);
+result.put("trackerName", trackerName);
+result.put("retiredAssetCount", retiredAssetIds.size());
+result.put("scanned", scanned);
+result.put("handled", handled);
+result.put("skippedAlreadyProcessed", skippedAlreadyProcessed);
+result.put("assetSummaries", assetSummaries);
+result.put("endTime", new Date());
+
+logger.info("Completed KeyChain retired asset cleanup rule. handled=" + handled + ", skippedAlreadyProcessed=" + skippedAlreadyProcessed);
+return result;
+  ]]></Source>
+</Rule>
